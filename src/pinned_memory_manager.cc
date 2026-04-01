@@ -27,7 +27,12 @@
 
 #include "pinned_memory_manager.h"
 
+#include <cstring>
 #include <sstream>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif  // __linux__
 
 #include "numa_utils.h"
 #include "triton/common/logging.h"
@@ -62,6 +67,99 @@ ParseIntOption(const std::string& msg, const std::string& arg, int* value)
   return Status::Success;
 }
 
+// Allocates a pinned slab for the memory pool.
+//
+// When use_huge_pages is true (TRITON_PINNED_MEMORY_HUGE_PAGES env var):
+//   1. Tries mmap(MAP_HUGETLB) for 2 MB pages — requires
+//      /proc/sys/vm/nr_hugepages > 0 on the host.
+//   2. Falls back to mmap(MADV_HUGEPAGE) for transparent huge pages if
+//      MAP_HUGETLB is unavailable.
+//   3. Pre-faults all pages with memset to lock them into physical memory
+//      before cudaHostRegister, avoiding demand-paging stalls later.
+//   4. Calls cudaHostRegister(cudaHostRegisterPortable) to pin the region.
+//
+// When use_huge_pages is false, falls back to cudaHostAlloc (original path).
+//
+// Returns the allocated pointer (nullptr on failure) and sets *out_mapped_size
+// to the actual mmap'd size (needed for munmap on deallocation) and
+// *out_huge_pages to true if the mmap+cudaHostRegister path was used.
+#ifdef TRITON_ENABLE_GPU
+static void*
+AllocPinnedSlab(
+    uint64_t size, bool use_huge_pages, bool* out_huge_pages,
+    size_t* out_mapped_size)
+{
+  *out_huge_pages = false;
+  *out_mapped_size = static_cast<size_t>(size);
+
+#ifdef __linux__
+  if (use_huge_pages) {
+    static constexpr size_t kHugePageSize = 2UL * 1024 * 1024;  // 2 MB
+    // Round up to huge page boundary for MAP_HUGETLB.
+    const size_t mapped_size =
+        (size + kHugePageSize - 1) & ~(kHugePageSize - 1);
+
+    void* ptr = mmap(
+        nullptr, mapped_size, PROT_READ | PROT_WRITE,
+        MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB, -1, 0);
+    if (ptr != MAP_FAILED) {
+      // Pre-fault to guarantee huge pages are physically allocated now.
+      // This also improves cudaHostRegister latency by avoiding page faults
+      // during the kernel-mode pin operation.
+      std::memset(ptr, 0, mapped_size);
+      auto err =
+          cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+      if (err == cudaSuccess) {
+        *out_huge_pages = true;
+        *out_mapped_size = mapped_size;
+        LOG_INFO << "Pinned memory pool using 2 MB huge pages (MAP_HUGETLB), "
+                 << "mapped size " << mapped_size;
+        return ptr;
+      }
+      LOG_WARNING << "cudaHostRegister failed after MAP_HUGETLB: "
+                  << cudaGetErrorString(err) << " — retrying with THP";
+      munmap(ptr, mapped_size);
+    } else {
+      LOG_WARNING << "MAP_HUGETLB failed (nr_hugepages may be 0) "
+                     "— retrying with transparent huge pages (MADV_HUGEPAGE)";
+    }
+
+    // Fallback: anonymous mmap + MADV_HUGEPAGE (THP, no reservation needed).
+    ptr = mmap(
+        nullptr, size, PROT_READ | PROT_WRITE,
+        MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (ptr == MAP_FAILED) {
+      LOG_WARNING << "mmap failed for pinned memory pool";
+      return nullptr;
+    }
+    madvise(ptr, size, MADV_HUGEPAGE);
+    std::memset(ptr, 0, size);  // pre-fault + encourage THP promotion
+    auto err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+    if (err == cudaSuccess) {
+      *out_huge_pages = true;
+      *out_mapped_size = size;
+      LOG_INFO << "Pinned memory pool using transparent huge pages "
+                  "(MADV_HUGEPAGE)";
+      return ptr;
+    }
+    LOG_WARNING << "cudaHostRegister failed after MADV_HUGEPAGE: "
+                << cudaGetErrorString(err)
+                << " — falling back to cudaHostAlloc";
+    munmap(ptr, size);
+  }
+#endif  // __linux__
+
+  // Original path: let the CUDA driver allocate and pin in one call.
+  void* ptr = nullptr;
+  auto err = cudaHostAlloc(&ptr, size, cudaHostAllocPortable);
+  if (err != cudaSuccess) {
+    LOG_WARNING << "cudaHostAlloc failed: " << cudaGetErrorString(err);
+    return nullptr;
+  }
+  return ptr;
+}
+#endif  // TRITON_ENABLE_GPU
+
 }  // namespace
 
 std::unique_ptr<PinnedMemoryManager> PinnedMemoryManager::instance_;
@@ -71,8 +169,10 @@ std::vector<std::shared_ptr<PinnedMemoryManager::PinnedMemory>>
     PinnedMemoryManager::allocated_pinned_memory_buffers_;
 
 PinnedMemoryManager::PinnedMemory::PinnedMemory(
-    void* pinned_memory_buffer, uint64_t size)
-    : pinned_memory_buffer_(pinned_memory_buffer)
+    void* pinned_memory_buffer, uint64_t size, bool huge_pages,
+    size_t mapped_size)
+    : pinned_memory_buffer_(pinned_memory_buffer), huge_pages_(huge_pages),
+      mapped_size_(mapped_size)
 {
   used_pinned_memory_byte_size_ = 0;
   if (pinned_memory_buffer_ != nullptr) {
@@ -81,12 +181,20 @@ PinnedMemoryManager::PinnedMemory::PinnedMemory(
   }
 }
 
-
 PinnedMemoryManager::PinnedMemory::~PinnedMemory()
 {
 #ifdef TRITON_ENABLE_GPU
   if (pinned_memory_buffer_ != nullptr) {
+#ifdef __linux__
+    if (huge_pages_) {
+      cudaHostUnregister(pinned_memory_buffer_);
+      munmap(pinned_memory_buffer_, mapped_size_);
+    } else {
+      cudaFreeHost(pinned_memory_buffer_);
+    }
+#else
     cudaFreeHost(pinned_memory_buffer_);
+#endif  // __linux__
   }
 #endif  // TRITON_ENABLE_GPU
 }
@@ -260,20 +368,30 @@ PinnedMemoryManager::Create(const Options& options)
     return Status::Success;
   }
 
+  // TRITON_PINNED_MEMORY_HUGE_PAGES: when set to any value other than "0",
+  // the pinned slab is allocated via mmap(MAP_HUGETLB) or mmap(MADV_HUGEPAGE)
+  // + cudaHostRegister instead of cudaHostAlloc. Huge pages reduce TLB misses
+  // during the CPU gather phase (FlushPendingPinned) when many small request
+  // buffers are being scattered into the contiguous staging buffer.
+  // Requires /proc/sys/vm/nr_hugepages > 0 for MAP_HUGETLB; transparent huge
+  // pages (THP) are used as fallback otherwise (no kernel config needed).
+  const char* hp_env = std::getenv("TRITON_PINNED_MEMORY_HUGE_PAGES");
+  const bool use_huge_pages = (hp_env != nullptr) && (hp_env[0] != '0');
+
   instance_.reset(new PinnedMemoryManager());
   if (options.host_policy_map_.empty()) {
     void* buffer = nullptr;
+    bool huge_pages = false;
+    size_t mapped_size = 0;
     if (options.pinned_memory_pool_byte_size_ > 0) {
 #ifdef TRITON_ENABLE_GPU
-      auto err = cudaHostAlloc(
-          &buffer, options.pinned_memory_pool_byte_size_,
-          cudaHostAllocPortable);
-      if (err != cudaSuccess) {
-        buffer = nullptr;
+      buffer = AllocPinnedSlab(
+          options.pinned_memory_pool_byte_size_, use_huge_pages, &huge_pages,
+          &mapped_size);
+      if (buffer == nullptr) {
         LOG_WARNING << "Unable to allocate pinned system memory, pinned memory "
-                       "pool will not be available: "
-                    << std::string(cudaGetErrorString(err));
-      } else if (options.pinned_memory_pool_byte_size_ != 0) {
+                       "pool will not be available";
+      } else {
         LOG_INFO << "Pinned memory pool is created at '"
                  << PointerToString(buffer) << "' with size "
                  << options.pinned_memory_pool_byte_size_;
@@ -284,8 +402,9 @@ PinnedMemoryManager::Create(const Options& options)
     }
     try {
       instance_->AddPinnedMemoryBuffer(
-          std::shared_ptr<PinnedMemory>(
-              new PinnedMemory(buffer, options.pinned_memory_pool_byte_size_)),
+          std::shared_ptr<PinnedMemory>(new PinnedMemory(
+              buffer, options.pinned_memory_pool_byte_size_, huge_pages,
+              mapped_size)),
           0);
     }
     catch (const std::exception& ex) {
@@ -323,23 +442,21 @@ PinnedMemoryManager::Create(const Options& options)
         continue;
       }
       void* buffer = nullptr;
+      bool huge_pages = false;
+      size_t mapped_size = 0;
       if (options.pinned_memory_pool_byte_size_ > 0) {
 #ifdef TRITON_ENABLE_GPU
-        auto err = cudaHostAlloc(
-            &buffer, options.pinned_memory_pool_byte_size_,
-            cudaHostAllocPortable);
-        if (err != cudaSuccess) {
-          buffer = nullptr;
+        buffer = AllocPinnedSlab(
+            options.pinned_memory_pool_byte_size_, use_huge_pages, &huge_pages,
+            &mapped_size);
+        if (buffer == nullptr) {
           LOG_WARNING
               << "Unable to allocate pinned system memory, pinned memory "
-                 "pool will not be available: "
-              << std::string(cudaGetErrorString(err));
-        } else if (options.pinned_memory_pool_byte_size_ != 0) {
+                 "pool will not be available";
+        } else {
           LOG_INFO << "Pinned memory pool is created at '"
                    << PointerToString(buffer) << "' with size "
                    << options.pinned_memory_pool_byte_size_;
-        } else {
-          LOG_INFO << "Pinned memory pool disabled";
         }
 #endif  // TRITON_ENABLE_GPU
       } else {
@@ -349,7 +466,8 @@ PinnedMemoryManager::Create(const Options& options)
       try {
         instance_->AddPinnedMemoryBuffer(
             std::shared_ptr<PinnedMemory>(new PinnedMemory(
-                buffer, options.pinned_memory_pool_byte_size_)),
+                buffer, options.pinned_memory_pool_byte_size_, huge_pages,
+                mapped_size)),
             node_mask);
       }
       catch (const std::exception& ex) {

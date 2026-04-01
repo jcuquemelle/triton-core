@@ -83,13 +83,21 @@ class PinnedMemoryManager {
  private:
   class PinnedMemory {
    public:
-    PinnedMemory(void* pinned_memory_buffer, uint64_t size);
+    // huge_pages: true when the slab was allocated via mmap+cudaHostRegister
+    //   (rather than cudaHostAlloc). Controls the deallocation path.
+    // mapped_size: the actual mmap'd byte count (may exceed 'size' when
+    //   MAP_HUGETLB rounds up to 2 MB alignment).
+    PinnedMemory(
+        void* pinned_memory_buffer, uint64_t size,
+        bool huge_pages = false, size_t mapped_size = 0);
     ~PinnedMemory();
     void* Allocate(uint64_t size);
     void Deallocate(void* ptr);
     uint64_t GetUsedPinnedMemorySizeInternal();
 
     void* pinned_memory_buffer_;
+    bool huge_pages_;
+    size_t mapped_size_;
     std::mutex buffer_mtx_;
     uint64_t used_pinned_memory_byte_size_;
     std::map<void*, uint64_t> allocated_memory_info_;
